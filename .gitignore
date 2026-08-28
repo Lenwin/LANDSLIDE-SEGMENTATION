@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+runs/
+predictions/
+*.pt
+*.h5
+data/archive/
+!configs/*.yaml
+.venv/
+myenv/
+.vscode/

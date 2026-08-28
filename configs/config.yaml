@@ -1,0 +1,168 @@
+# =============================================================================
+# Landslide4Sense — semantic segmentation configuration
+# Every value here is consumed by main.py; nothing is hard-coded in the code.
+# Override any key from the CLI:  python main.py train --opts train.epochs=50
+# =============================================================================
+
+project:
+  name: landslide-unet
+  output_dir: runs           # runs/<project.name>/<timestamp>/ holds ckpts+logs
+  seed: 42
+  deterministic: true        # cudnn.deterministic; ~10-20% slower, fully reproducible
+  device: auto               # auto | cuda | cuda:0 | cpu
+
+data:
+  # ---- Source layout -------------------------------------------------------
+  # Landslide4Sense: <root>/TrainData/img/image_*.h5  +  <root>/TrainData/mask/mask_*.h5
+  root: /home/lenwin/ANACONDACODES/DEEPLEARNING/LandSlide-Segmentation/landslide_segmentation/data/archive
+  train_img_dir: TrainData/img
+  train_mask_dir: TrainData/mask
+  test_img_dir: ValidData/img     # unlabeled competition set, used by `predict`
+  test_mask_dir: null             # set if you have held-out labels
+  img_glob: "*.h5"
+  mask_glob: "*.h5"
+  img_key: img                    # HDF5 dataset key inside each image file
+  mask_key: mask                  # HDF5 dataset key inside each mask file
+  pair_by: numeric_id             # numeric_id | sorted  (numeric_id is robust to
+                                  # image_2.h5 vs image_10.h5 lexicographic ordering)
+
+  # ---- Input feature construction -----------------------------------------
+  # Bands in the raw cube (0-indexed): 0-11 = Sentinel-2 B1..B12,
+  #   12 = slope, 13 = DEM/elevation.  B2=1 (blue) B3=2 (green) B4=3 (red) B8=7 (NIR)
+  # `channels` is an ordered recipe. Each entry is either a raw band index or a
+  # named spectral index. This is the ONE place that defines model in_channels.
+  channels:
+    - band: 3        # Red   (B4)
+    - band: 2        # Green (B3)
+    - band: 1        # Blue  (B2)
+    - index: ndvi    # (NIR - Red) / (NIR + Red)
+    - band: 12       # Slope
+    - band: 13       # Elevation
+  # Available named indices: ndvi, ndwi, ndmi, bsi, savi. Band roles below feed them.
+  band_roles: {blue: 1, green: 2, red: 3, nir: 7, swir1: 10, swir2: 11}
+
+  # ---- Normalization -------------------------------------------------------
+  # 'dataset' statistics are computed ONCE over the TRAIN SPLIT ONLY and cached to
+  # stats.json. This removes the per-patch max-scaling used in the notebooks, which
+  # leaked sample statistics into the input and was not reproducible at inference.
+  normalize: dataset              # dataset | percentile | none
+  stats_file: stats.json          # relative to output run dir (or an absolute path)
+  stats_sample_size: 1000         # patches sampled to estimate mean/std (0 = all)
+  percentile_clip: [2.0, 98.0]    # used when normalize == percentile
+  nan_fill: 0.0                   # NaNs / infs in inputs are replaced with this
+  cache_in_memory: false          # true = preload whole split to RAM (float32, ~1.1 GB)
+
+  # ---- Splits --------------------------------------------------------------
+  split:
+    val_fraction: 0.15
+    test_fraction: 0.10           # 0 to disable; carved from the labelled train set
+    strategy: random              # random | stratified_positive | file
+    file: null                    # path to a json {train:[ids], val:[ids], test:[ids]}
+    save_to: splits.json          # written into the run dir for exact reproduction
+
+  num_classes: 1                  # 1 => binary (sigmoid). >1 => multi-class (softmax)
+  ignore_index: 255               # label value excluded from loss and metrics
+
+loader:
+  batch_size: 16
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 4
+  drop_last: true                 # train only; keeps BatchNorm stats sane
+
+augment:
+  enabled: true
+  backend: auto                   # auto | albumentations | numpy
+  # Only reflectance/geometry-safe ops: multispectral channels must not be
+  # colour-jittered as if they were sRGB.
+  hflip: 0.5
+  vflip: 0.5
+  rot90: 0.5
+  transpose: 0.2
+  shift_scale_rotate: {p: 0.3, shift: 0.0625, scale: 0.15, rotate: 30}
+  elastic: {p: 0.0, alpha: 30, sigma: 5}
+  gauss_noise: {p: 0.2, std: 0.02}       # in normalized units
+  brightness_contrast: {p: 0.2, factor: 0.1}   # multiplicative gain/offset, all bands
+  random_crop: null                       # e.g. 112 to crop then resize back
+
+model:
+  arch: unet                      # unet | unet_resnet | smp
+  in_channels: null               # null => inferred from data.channels
+  out_channels: null              # null => inferred from data.num_classes
+  unet:
+    base_width: 32                # notebook used 16; 32 is a better capacity/cost point
+    depth: 4                      # number of downsampling stages
+    norm: batch                   # batch | group | none
+    dropout: 0.1                  # applied in the two deepest stages only
+    upsample: transpose           # transpose | bilinear
+  unet_resnet:
+    encoder: resnet34             # resnet18 | resnet34 | resnet50
+    pretrained: true              # ImageNet weights; conv1 is band-inflated for N>3
+    freeze_encoder_epochs: 0
+  smp:                            # used only if segmentation_models_pytorch is installed
+    name: Unet
+    encoder_name: resnet34
+    encoder_weights: imagenet
+
+loss:
+  # Landslide pixels are ~2% of the dataset => plain BCE collapses to all-background.
+  name: bce_dice                  # bce | dice | bce_dice | focal | tversky |
+                                  # focal_tversky | ce | ce_dice
+  bce_weight: 0.5                 # bce_dice: total = w*BCE + (1-w)*SoftDice
+  pos_weight: auto                # auto = neg/pos ratio from train split, or a float, or null
+  pos_weight_cap: 20.0            # clamp on the auto value; uncapped it destabilizes AMP
+  dice_smooth: 1.0
+  per_image_dice: true            # per-sample dice then mean (the notebook's global-batch
+                                  # dice hides small landslides inside large batches)
+  focal: {alpha: 0.25, gamma: 2.0}
+  tversky: {alpha: 0.3, beta: 0.7, gamma: 1.3}   # beta>alpha penalizes false negatives
+
+train:
+  epochs: 100
+  optimizer: adamw                # adamw | adam | sgd
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  momentum: 0.9                   # sgd only
+  scheduler: cosine               # cosine | plateau | onecycle | step | none
+  warmup_epochs: 3
+  min_lr: 1.0e-6
+  step: {size: 30, gamma: 0.1}
+  plateau: {factor: 0.5, patience: 5}
+  amp: true                       # mixed precision (bf16 if supported, else fp16+GradScaler)
+  grad_clip: 1.0                  # 0 to disable
+  accum_steps: 1                  # effective batch = batch_size * accum_steps
+  channels_last: false
+  compile: false                  # torch.compile; big speedup, slow first epoch
+  ema: {enabled: false, decay: 0.999}
+
+  monitor: val/f1                 # metric driving checkpointing + early stopping
+  monitor_mode: max
+  early_stopping: {enabled: true, patience: 15, min_delta: 1.0e-4}
+  save_last: true
+  save_top_k: 1
+  resume: null                    # path to checkpoint.pt, or "auto"
+  log_every: 20                   # batches
+  tensorboard: true
+
+eval:
+  threshold: 0.5                  # binary decision threshold
+  tune_threshold: true            # sweep on val, write best threshold into the checkpoint
+  threshold_grid: [0.05, 0.95, 19]  # start, stop, num
+  tta: false                      # hflip/vflip/rot90 test-time augmentation
+  save_predictions: false
+  num_visualize: 12               # qualitative overlays written to the run dir
+
+predict:
+  input: null                     # file, directory, or glob
+  output_dir: predictions
+  checkpoint: null                # null => best.pt of the run in --run-dir
+  save_format: png                # png | h5 | npy | geotiff (geotiff needs rasterio)
+  save_probability: false
+  overlay: true
+  # Full-scene inference: tiles a large raster with overlap and cosine-blends seams.
+  sliding_window:
+    enabled: false
+    window: 128
+    overlap: 0.25
+    batch_size: 32

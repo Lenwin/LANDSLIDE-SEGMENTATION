@@ -1,0 +1,19 @@
+# Core — everything the pipeline needs to train, evaluate and predict.
+# Install PyTorch first, matched to your CUDA version:
+#   https://pytorch.org/get-started/locally/
+torch>=2.1
+torchvision>=0.16        # ResNet encoders for model.arch=unet_resnet
+numpy>=1.24
+h5py>=3.8                # HDF5 patch reader
+PyYAML>=6.0              # configs/config.yaml
+matplotlib>=3.7          # utils/visualizer.py
+
+# Recommended
+albumentations>=1.3      # richer geometric augmentation; a numpy fallback is built in
+tensorboard>=2.13        # training curves; metrics.csv is written regardless
+tqdm>=4.65
+
+# Optional
+# segmentation-models-pytorch>=0.3   # model.arch=smp (UNet++/DeepLabV3+/... encoders)
+# rasterio>=1.3                      # predict.save_format=geotiff, georeferenced scenes
+# pytest>=7.4                        # tests/
